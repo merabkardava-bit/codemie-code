@@ -71,7 +71,7 @@ codemie-code "analyze this code"
 
 # Override with specific profile for one command
 codemie-claude --profile work-litellm "review PR"
-codemie-gemini --profile personal-openai "generate tests"
+codemie-agy --profile work-litellm --task "generate tests"
 
 # Show profile details
 codemie profile show work-litellm
@@ -221,6 +221,8 @@ be used as the permanent corporate configuration.
 
 With either value, a hook process (`codemie hook`, `codemie sound`) performs no update check, runs pending migrations silently and shows no what's-new notice; the next interactive `codemie` run checks and updates.
 
+After a silent auto-update installs, the command you ran restarts once on the updated install and then runs as usual. The restart is automatic: stdin, stdout and exit codes pass through, and the update check is not repeated in the restarted process.
+
 - **Rate Limited**: Only checks once per interval (default: 24 hours)
   - First invocation: Checks npm registry (5s max timeout)
   - Subsequent invocations within interval: Instant (no network call)
@@ -313,7 +315,8 @@ Location: `~/.codemie/codemie-cli.config.json`
 AI/Run CodeMie CLI automatically validates model compatibility:
 
 - **Claude**: Both Claude and GPT models
-- **Gemini CLI**: Gemini models only (gemini-2.5-flash, gemini-2.5-pro, gemini-1.5-pro, etc.)
+- **Antigravity CLI**: Any model in the CodeMie catalog (Gemini, Claude, GPT)
+- **Gemini CLI** (deprecated, use Antigravity CLI): Gemini models only (gemini-2.5-flash, gemini-2.5-pro, gemini-1.5-pro, etc.)
 - **CodeMie Native**: All supported models
 
 When incompatible models are detected, AI/Run CodeMie CLI will:

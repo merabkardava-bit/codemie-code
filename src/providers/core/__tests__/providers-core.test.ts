@@ -10,6 +10,10 @@
  * abstract bases without any real HTTP.
  */
 
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 import { BaseHealthCheck } from '../base/BaseHealthCheck.js';
@@ -396,6 +400,57 @@ describe('defaultAgentHooks', () => {
       else process.env.CODEMIE_CLAUDE_MODEL_PICKER_SETTINGS = originalPickerSettings;
     });
 
+    describe('a user --settings flag on a launch whose per-launch file carries telemetry env (CR-023)', () => {
+      let dir: string;
+      let launchFile: string;
+      const launchEnv = { OTEL_EXPORTER_OTLP_ENDPOINT: 'http://127.0.0.1:47003/v1/analytics/otlp', CLAUDE_CODE_ENABLE_TELEMETRY: '1' };
+      const readJson = (file: string): Record<string, unknown> => JSON.parse(readFileSync(file, 'utf-8')) as Record<string, unknown>;
+
+      beforeEach(() => {
+        delete process.env.CODEMIE_CLAUDE_EXTENSION_DIR;
+        dir = mkdtempSync(join(tmpdir(), 'codemie-launch-settings-'));
+        launchFile = join(dir, 'launch.json');
+        writeFileSync(launchFile, JSON.stringify({ availableModels: ['m1'], env: launchEnv }), { mode: 0o600 });
+        process.env.CODEMIE_CLAUDE_MODEL_PICKER_SETTINGS = launchFile;
+      });
+      afterEach(() => {
+        rmSync(dir, { recursive: true, force: true });
+      });
+
+      it('merges the user settings file into the per-launch file and points the flag at it, the launch env winning', () => {
+        const userFile = join(dir, 'user.json');
+        writeFileSync(userFile, JSON.stringify({ model: 'opus', env: { MY_VAR: '1', CLAUDE_CODE_ENABLE_TELEMETRY: '0' } }));
+
+        const result = claudeHooks.enrichArgs!(['--settings', userFile, 'chat'], {} as AgentConfig);
+
+        expect(result).toEqual(['--settings', launchFile, 'chat']);
+        expect(readJson(launchFile)).toEqual({
+          model: 'opus',
+          availableModels: ['m1'],
+          env: { MY_VAR: '1', ...launchEnv },
+        });
+      });
+
+      it('takes inline JSON and the --settings= form the same way', () => {
+        const result = claudeHooks.enrichArgs!(['chat', '--settings={"model":"sonnet"}'], {} as AgentConfig);
+
+        expect(result).toEqual(['chat', `--settings=${launchFile}`]);
+        expect(readJson(launchFile)).toMatchObject({ model: 'sonnet', env: launchEnv });
+      });
+
+      it('leaves user settings that cannot be read as they are', () => {
+        const args = ['--settings', join(dir, 'missing.json')];
+        expect(claudeHooks.enrichArgs!(args, {} as AgentConfig)).toEqual(args);
+      });
+
+      it('a per-launch file with no telemetry env keeps the old rule: the user flag wins untouched', () => {
+        writeFileSync(launchFile, JSON.stringify({ availableModels: ['m1'] }));
+        const args = ['--settings', '{"model":"sonnet"}'];
+        expect(claudeHooks.enrichArgs!(args, {} as AgentConfig)).toEqual(args);
+        expect(readJson(launchFile)).toEqual({ availableModels: ['m1'] });
+      });
+    });
+
     it('returns args unchanged when the extension dir env var is unset', () => {
       delete process.env.CODEMIE_CLAUDE_EXTENSION_DIR;
       const args = ['chat', '--foo'];
@@ -409,11 +464,47 @@ describe('defaultAgentHooks', () => {
       expect(result).toEqual(['--plugin-dir', '/plugins/here', 'chat']);
     });
 
-    it('does not duplicate --plugin-dir when already present', () => {
+    it('keeps a user --plugin-dir and still passes the extension once', () => {
       process.env.CODEMIE_CLAUDE_EXTENSION_DIR = '/plugins/here';
-      const args = ['--plugin-dir', '/other', 'chat'];
-      const result = claudeHooks.enrichArgs!(args, {} as AgentConfig);
-      expect(result).toBe(args);
+      const userPlugin = mkdtempSync(join(tmpdir(), 'codemie-user-plugin-'));
+      try {
+        const manifestDir = join(userPlugin, '.claude-plugin');
+        mkdirSync(manifestDir);
+        writeFileSync(join(manifestDir, 'plugin.json'), JSON.stringify({ name: 'unrelated-plugin' }));
+
+        const args = ['--plugin-dir', userPlugin, 'chat'];
+        const result = claudeHooks.enrichArgs!(args, {} as AgentConfig);
+        expect(result).toEqual(['--plugin-dir', '/plugins/here', ...args]);
+      } finally {
+        rmSync(userPlugin, { recursive: true, force: true });
+      }
+    });
+
+    it('does not duplicate the extension when the user already passed it (either flag form)', () => {
+      process.env.CODEMIE_CLAUDE_EXTENSION_DIR = '/plugins/here';
+      const spaced = ['--plugin-dir', '/other', '--plugin-dir', '/plugins/here', 'chat'];
+      const equals = ['--plugin-dir=/plugins/here', 'chat'];
+      expect(claudeHooks.enrichArgs!(spaced, {} as AgentConfig)).toBe(spaced);
+      expect(claudeHooks.enrichArgs!(equals, {} as AgentConfig)).toBe(equals);
+    });
+
+    it('keeps the explicitly selected CodeMie source plugin instead of injecting the installed copy', () => {
+      process.env.CODEMIE_CLAUDE_EXTENSION_DIR = '/plugins/here';
+      const sourcePlugin = fileURLToPath(new URL('../../../agents/plugins/claude/plugin/', import.meta.url));
+      const args = ['--plugin-dir', '/other', '--plugin-dir', sourcePlugin, 'chat'];
+      expect(claudeHooks.enrichArgs!(args, {} as AgentConfig)).toBe(args);
+    });
+
+    it('does not inject the same extension when the explicit path has a trailing slash', () => {
+      process.env.CODEMIE_CLAUDE_EXTENSION_DIR = '/plugins/here';
+      const args = ['--plugin-dir', '/plugins/here/', 'chat'];
+      expect(claudeHooks.enrichArgs!(args, {} as AgentConfig)).toBe(args);
+    });
+
+    it('ignores --plugin-dir text after the -- boundary', () => {
+      process.env.CODEMIE_CLAUDE_EXTENSION_DIR = '/plugins/here';
+      const result = claudeHooks.enrichArgs!(['--', '--plugin-dir', '/plugins/here'], {} as AgentConfig);
+      expect(result).toEqual(['--plugin-dir', '/plugins/here', '--', '--plugin-dir', '/plugins/here']);
     });
 
     // Claude Code ignores ANTHROPIC_MODEL; --model is the only way the profile's

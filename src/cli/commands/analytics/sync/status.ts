@@ -28,9 +28,11 @@ import { lookbackText, webhookHost } from './format.js';
 import { readMarker } from './marker.js';
 import { errorMessage, redactSecrets } from './redact.js';
 import type { TargetId } from './run-sync.js';
-import { createRealSchedulerDeps, createScheduler } from './scheduler/index.js';
+import { createRealSchedulerDeps, createScheduler, resolveSchedulerName } from './scheduler/index.js';
+import type { JobState, Scheduler } from './scheduler/index.js';
 import { gitMarkerPath } from './targets/git-target.js';
 import type { SyncSettings } from './types.js';
+import { realIdentityDeps, resolveSyncIdentity } from './identity.js';
 
 /** Every side effect `runStatus` needs, injected so tests run without a real scheduler, fs
  * or clock. `createRealStatusDeps()` below wires the real ones. */
@@ -38,13 +40,16 @@ export interface StatusDeps {
   /** Throws on an unreadable/invalid settings file; `null` means "not installed" (no
    * settings file at all). */
   loadSettings(): Promise<SyncSettings | null>;
-  query(): Promise<'enabled' | 'disabled'>;
+  /** A scheduler bound to the given OS job name (the resolved one). */
+  schedulerFor(name: string): Scheduler;
   /** The run log's full contents, or `null` when the file does not exist (or cannot be
    * read) — status never fails over a missing/unreadable log; it just reports "never". */
   readLog(): Promise<string | null>;
   readMarker(target: TargetId, now: Date): Promise<Date | null>;
   now(): Date;
   print(line: string): void;
+  /** The lines of the machine's collection, printed after the first line of an installed status; none when absent. */
+  collectionLines?(context: { job: Scheduler }): Promise<string[]>;
 }
 
 /** One parsed outcome line from the run log. */
@@ -142,7 +147,7 @@ function describeOutcome(outcome: string): string {
   return outcome;
 }
 
-function lastRunText(lastRun: LastRun | null): string {
+export function lastRunText(lastRun: LastRun | null): string {
   return lastRun === null ? 'never' : `${lastRun.at} — ${describeOutcome(lastRun.outcome)}`;
 }
 
@@ -179,11 +184,16 @@ export async function runStatus(deps: StatusDeps): Promise<number> {
     return 0;
   }
 
-  const enabled = await deps.query();
+  const jobName = resolveSchedulerName(settings, process.platform);
+  const enabled: JobState = await deps.schedulerFor(jobName).query();
   const now = deps.now();
   const log = await deps.readLog();
 
   deps.print(`Analytics sync: ${enabled}`);
+  for (const line of (await deps.collectionLines?.({ job: deps.schedulerFor(jobName) })) ?? []) {
+    deps.print(line);
+  }
+  deps.print(`  OS job name:           ${jobName}`);
   if (enabled === 'disabled') {
     deps.print('  The OS job is missing or disabled outside the CLI. Run install again (the command your team lead shared):');
     deps.print('  codemie analytics sync install --webhook-b64 <value> | --webhook <url> | --git-repo <url>');
@@ -223,13 +233,16 @@ async function readSyncLog(): Promise<string | null> {
 }
 
 /** Real dependencies for `runStatus`: the real settings store, scheduler query, run log read
- * and marker read, and `console.log`. */
+ * and marker read, `console.log`, and the status lines of the machine's collection. */
 export function createRealStatusDeps(): StatusDeps {
-  const scheduler = createScheduler(createRealSchedulerDeps());
-
   return {
+    collectionLines: async ({ job }) => {
+      const { backgroundCollection } = await import('../../shared/analytics-collection/resolve.js');
+      const { statusLines } = await backgroundCollection();
+      return statusLines ? statusLines({ job, resolveIdentity: () => resolveSyncIdentity(realIdentityDeps) }) : [];
+    },
     loadSettings: () => loadSyncSettings(),
-    query: () => scheduler.query(),
+    schedulerFor: (name: string) => createScheduler(createRealSchedulerDeps(), name),
     readLog: readSyncLog,
     readMarker: (target: TargetId, now: Date) => readMarker(now, target === 'git' ? gitMarkerPath() : undefined),
     now: () => new Date(),

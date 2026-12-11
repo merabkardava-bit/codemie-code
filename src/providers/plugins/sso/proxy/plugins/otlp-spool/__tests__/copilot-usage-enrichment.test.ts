@@ -9,6 +9,8 @@ vi.mock('@/utils/logger.js', () => ({
 }));
 
 import { logger } from '@/utils/logger.js';
+import { readSessionState, updateSessionState } from '@/agents/plugins/copilot-cli-otlp/copilot-cli-otlp.state.js';
+import { appendSpool } from '../spool-io.js';
 
 import {
   COPILOT_CLI_OTLP_AGENT,
@@ -196,6 +198,60 @@ describe('enrichSessionUsage', () => {
     expect(new Set(first).size).toBe(first.length);
   });
 
+  it('attaches no price_meta, even for a priceable model: the hook stop pass and its summaries own it', async () => {
+    const record = JSON.stringify({
+      type: 'session.usage_record',
+      timestamp: new Date(END_MS + 600).toISOString(),
+      data: { usage: { model: 'claude-sonnet-4.5', apiCallId: 'api-1', inputTokens: 10, outputTokens: 2, initiator: 'user' } },
+    });
+    await writeFile(eventsFile, `${startLine}\n${record}\n${shutdownLine(END_MS + 1200)}\n`);
+    const clock = fakeClock();
+    expect(await enrichSessionUsage(sessionEnd(), clock.sleep, clock.now)).toBe('enriched');
+    const events = await spooled();
+    expect(events.map((e) => e.type)).toEqual(['agent.usage.request', 'agent.session.summary']);
+    expect(events[0]).toMatchObject({ model: 'claude-sonnet-4-5' });
+    expect(events.some((e) => 'price_meta' in e)).toBe(false);
+  });
+
+  describe('price_meta for a model the stop pass never saw', () => {
+    const usageRecord = (model: string, id: string, atMs: number): string => JSON.stringify({
+      type: 'session.usage_record',
+      timestamp: new Date(atMs).toISOString(),
+      data: { usage: { model, apiCallId: id, inputTokens: 10, outputTokens: 2, initiator: 'user' } },
+    });
+    const sessionLines = (): string => `${startLine}
+${usageRecord('claude-sonnet-4.5', 'a1', END_MS + 400)}
+`
+      + `${usageRecord('gpt-5.2', 'a2', END_MS + 800)}
+${shutdownLine(END_MS + 1200)}
+`;
+    const models = (meta: unknown): string[] => Object.keys((meta as { models: Record<string, unknown> }).models);
+
+    it('puts the rates of a model first seen in the final slice on its row and on the final summary', async () => {
+      await updateSessionState(SID, { priceMetaModels: ['claude-sonnet-4-5'] });
+      await writeFile(eventsFile, sessionLines());
+      const clock = fakeClock();
+      expect(await enrichSessionUsage(sessionEnd(), clock.sleep, clock.now)).toBe('enriched');
+
+      const events = await spooled();
+      const rows = events.filter((e) => e.type === 'agent.usage.request');
+      const summary = events.find((e) => e.type === 'agent.session.summary')!;
+      // The covered model's row stays as it was; the new model's row carries the meta of both models.
+      expect(rows.find((r) => r.model === 'claude-sonnet-4-5')).not.toHaveProperty('price_meta');
+      expect(models(rows.find((r) => r.model === 'gpt-5.2')?.price_meta)).toEqual(['claude-sonnet-4-5', 'gpt-5.2']);
+      expect(models(summary.price_meta)).toEqual(['claude-sonnet-4-5', 'gpt-5.2']);
+      expect(summary).toMatchObject({ is_final: true });
+    });
+
+    it('attaches nothing when the stop pass already covered every model of the session', async () => {
+      await updateSessionState(SID, { priceMetaModels: ['claude-sonnet-4-5', 'gpt-5.2'] });
+      await writeFile(eventsFile, sessionLines());
+      const clock = fakeClock();
+      expect(await enrichSessionUsage(sessionEnd(), clock.sleep, clock.now)).toBe('enriched');
+      expect((await spooled()).some((e) => 'price_meta' in e)).toBe(false);
+    });
+  });
+
   it('emits only the final summary when the shutdown carries no model usage', async () => {
     await writeFile(eventsFile, `${startLine}\n${JSON.stringify({ type: 'session.shutdown', timestamp: new Date(END_MS + 1200).toISOString(), data: {} })}\n`);
     const clock = fakeClock();
@@ -256,6 +312,48 @@ describe('enrichSessionUsage', () => {
     const resumed = sessionEnd({ timestamp: new Date(resumedEndMs).toISOString() });
 
     expect(await enrichSessionUsage(resumed, clock.sleep, clock.now)).toBe('enriched');
+  });
+
+  it('enriches a delayed native end only through its own shutdown and preserves the resumed run state', async () => {
+    const firstShutdown = END_MS + 1_200;
+    const resumeStart = END_MS + 10_000;
+    const sessionStateRoot = join(dir, 'custom', 'session-state');
+    await mkdir(join(sessionStateRoot, SID), { recursive: true });
+    expect(await updateSessionState(SID, { sessionStateRoot })).toBe(true);
+    const at = (ms: number) => new Date(ms).toISOString();
+    const transcriptEvent = (type: string, ms: number, data: Record<string, unknown>) =>
+      JSON.stringify({ type, timestamp: at(ms), data });
+    const tool = (toolCallId: string, ms: number) => [
+      transcriptEvent('tool.execution_start', ms, { toolCallId, toolName: 'read_agent', arguments: {} }),
+      transcriptEvent('tool.execution_complete', ms + 1, { toolCallId, success: true }),
+    ];
+    await writeFile(join(sessionStateRoot, SID, 'events.jsonl'), [
+      startLine,
+      transcriptEvent('hook.start', END_MS - 300, { hookType: 'preToolUse', input: { toolCallId: 'hooked-tool' } }),
+      ...tool('hooked-tool', END_MS - 200),
+      ...tool('first-run-tool', END_MS - 100),
+      shutdownLine(firstShutdown),
+      transcriptEvent('session.resume', resumeStart, {}),
+      ...tool('resumed-run-tool', resumeStart + 100),
+      shutdownLine(resumeStart + 1_200),
+    ].join('\n') + '\n');
+    const firstEnd = sessionEnd();
+    const spool = [firstEnd, {
+      type: 'agent.session.start', session_id: SID, timestamp: at(resumeStart), source: 'resume',
+    }].map((event) => JSON.stringify({ agentName: COPILOT_CLI_OTLP_AGENT, hookEvent: JSON.stringify(event) }));
+    await appendSpool(SID, 'hooks', spool.join('\n') + '\n');
+
+    const clock = fakeClock();
+    expect(await enrichSessionUsage(firstEnd, clock.sleep, clock.now)).toBe('enriched');
+
+    const events = await spooled();
+    const summaries = events.filter((event) => event.type === 'agent.session.summary');
+    expect(summaries).toHaveLength(1);
+    expect(summaries[0]).toMatchObject({ ended_at: at(firstShutdown), is_final: true, tool_calls: 2 });
+    for (const type of ['agent.tool.start', 'agent.tool.end']) {
+      expect(events.filter((event) => event.type === type).map((event) => event.tool_use_id)).toEqual(['first-run-tool']);
+    }
+    expect(readSessionState(SID).sessionStateRoot).toBe(sessionStateRoot);
   });
 
   it('rejects an unsafe session id before any filesystem read or spool append', async () => {
