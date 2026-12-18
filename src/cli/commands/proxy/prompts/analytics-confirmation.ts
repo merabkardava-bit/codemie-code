@@ -2,8 +2,11 @@ import chalk from 'chalk';
 import inquirer from 'inquirer';
 import type { AllowlistState } from '@/agents/plugins/claude-code-otlp/claude-code-otlp.allowlist.js';
 
-/** `enable` applies the analytics configuration; `cancel` covers Decline and a closed prompt. */
-export type AnalyticsConfirmationResult = 'enable' | 'cancel';
+/**
+ * `enable` applies the analytics configuration; `enable-with-consent` does too and the user also confirmed the
+ * work-consent question; `cancel` covers Decline and a closed prompt.
+ */
+export type AnalyticsConfirmationResult = 'enable' | 'enable-with-consent' | 'cancel';
 
 /** Inputs that determine the wording of the analytics confirmation prompt. */
 export interface AnalyticsConfirmationOptions {
@@ -20,6 +23,11 @@ export interface AnalyticsConfirmationOptions {
    * or absent.
    */
   routedClients?: string[];
+  /**
+   * When set, a Confirm / Decline question about including personal Claude subscriptions comes after the main question
+   * is confirmed. It names no repository or project: the answer covers the chosen project in every folder.
+   */
+  workConsentQuestion?: true;
 }
 
 const INVALID_ALLOWLIST_NOTE = 'The project list in Claude Code settings cannot be read and will be replaced.';
@@ -27,15 +35,23 @@ const INVALID_ALLOWLIST_NOTE = 'The project list in Claude Code settings cannot 
 /**
  * Show the analytics confirmation and wait for the user's decision. The details
  * are printed first, then the same inquirer list used by `codemie setup` asks
- * Confirm / Decline. A closed prompt resolves to `cancel` so the caller leaves the
- * allowlist and daemon untouched. Callers must gate on an interactive terminal.
+ * Confirm / Decline, followed by the work-consent Confirm / Decline question when `workConsentQuestion` is set.
+ * A closed prompt resolves to `cancel` so the caller leaves the allowlist and daemon untouched. Callers must gate
+ * on an interactive terminal.
  */
 export async function promptAnalyticsConfirmation(
   options: AnalyticsConfirmationOptions,
 ): Promise<AnalyticsConfirmationResult> {
   console.log(buildAnalyticsConfirmationMessage(options));
-  return (await promptConfirmDecline('Enable Claude Code analytics?')) ? 'enable' : 'cancel';
+  if (!(await promptConfirmDecline('Enable Claude Code analytics?'))) return 'cancel';
+  if (!options.workConsentQuestion) return 'enable';
+  const answer = await askConfirm(WORK_CONSENT_QUESTION);
+  if (answer === undefined) return 'cancel';
+  return answer ? 'enable-with-consent' : 'enable';
 }
+
+/** One answer per project, valid in every folder: the wording is the same whatever the scope. */
+const WORK_CONSENT_QUESTION = 'Include analytics from personal Claude subscriptions for this project, in every folder?';
 
 /** `confirm` drops the project list; `cancel` covers Decline and a closed prompt. */
 export type ScopeDropConfirmationResult = 'confirm' | 'cancel';
@@ -70,12 +86,18 @@ export function buildScopeDropLines(options: ScopeDropConfirmationOptions): stri
 
 /** The Confirm / Decline list; a closed prompt (Ctrl+C) counts as Decline. */
 async function promptConfirmDecline(message: string): Promise<boolean> {
+  return (await askConfirm(message)) === true;
+}
+
+/** A Confirm (preselected) / Decline list: the answer, or `undefined` when the prompt was closed (Ctrl+C). */
+async function askConfirm(message: string): Promise<boolean | undefined> {
   try {
     const { enable } = await inquirer.prompt<{ enable: boolean }>([
       {
         type: 'list',
         name: 'enable',
         message,
+        default: true,
         choices: [
           { name: 'Confirm', value: true },
           { name: 'Decline', value: false },
@@ -85,7 +107,7 @@ async function promptConfirmDecline(message: string): Promise<boolean> {
     return enable;
   } catch (error) {
     if (error instanceof Error && (error.name === 'ExitPromptError' || error.name === 'AbortPromptError')) {
-      return false;
+      return undefined;
     }
     throw error;
   }

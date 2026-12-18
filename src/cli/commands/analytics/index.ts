@@ -15,12 +15,13 @@ import type { InstallOptions } from './sync/types.js';
 import type { BootstrapOptions } from './sync/bootstrap/types.js';
 import type { ExportFormat } from './report/output-target.js';
 import { logger } from '../../../utils/logger.js';
-import { parseDateOnly } from '@/utils/date-filter.js';
+import { invalidDurationMessage, parseDateOnly, parseDuration } from '@/utils/date-filter.js';
 import { SessionsSource } from './sources/sessions-source.js';
 import { OtelSource } from './sources/otel-source.js';
+import { createViewCommand } from './view/view-command.js';
+import { createHealthCommand } from './health/command.js';
 import type { AnalyticsSource } from './sources/types.js';
 import { ConfigLoader } from '../../../utils/config.js';
-import { parseDuration } from './date-args.js';
 import { EMAIL_REGEX } from './sync/identity.js';
 import { includeExternalFor } from './sync/policy.js';
 import type { IncludeExternalPolicy } from './sync/types.js';
@@ -109,11 +110,21 @@ export function createAnalyticsCommand(): Command {
     });
   command.addCommand(otel);
 
+  // `codemie analytics view --input <export.json>` — numbers, a session trace or the HTML report
+  // from an existing export, without reading agent logs. Options typed after `view` reach it
+  // alone, so it carries the removed `--report*` stubs too: they fail there as they do here.
+  const view = createViewCommand();
+  for (const { flags, entry } of REMOVED_REPORT_FLAGS) view.addOption(removedOption(entry, flags));
+  command.addCommand(view);
+
   // `codemie analytics sync` — a daily per-user OS job that sends this machine's analytics
   // reports one way to the team's webhook and/or a team git repository. A pure group (no
   // action of its own, no `--from/--to/--last`): everything lives in its four subcommands
   // below.
   command.addCommand(createSyncCommand());
+
+  // `codemie analytics health --json` — the versioned health of this session's analytics, for other programs.
+  command.addCommand(createHealthCommand());
 
   return command;
 }
@@ -123,12 +134,19 @@ export function createAnalyticsCommand(): Command {
  * subcommand's own description says who runs it and what it changes (story AC, "Command
  * surface"). `.enablePositionalOptions()` mirrors the parent command so a subcommand's own
  * option (e.g. `install --include-external`) is never swallowed by an identically-named
- * option on `analytics` or on `sync` itself (D14).
+ * option on `analytics` or on `sync` itself (D14). This only holds when every ancestor is
+ * positional too: the root program in `src/cli/program.ts` must keep
+ * `.enablePositionalOptions()`, or `analytics` receives the options without `sync install`
+ * in front and takes `--include-external` as its own boolean.
+ *
+ * Every subcommand takes options only, so each sets `.allowExcessArguments(false)`: a stray
+ * word (such as an option value left behind by a mis-parse) fails the command instead of
+ * being silently ignored.
  */
 function createSyncCommand(): Command {
   const sync = new Command('sync')
     .description(
-      "Send this machine's analytics reports one way to the team's webhook and/or a team git repository on a daily schedule"
+      "Send this machine's analytics one way to the team's webhook and/or a team git repository on a daily schedule: the JSON report, and beside it the OTLP files of the local folder"
     )
     .enablePositionalOptions();
 
@@ -151,6 +169,7 @@ function createSyncCommand(): Command {
  * never pulls in the guided wizard's prompter or the webhook client. */
 function createSyncBootstrapCommand(): Command {
   return new Command('bootstrap')
+    .allowExcessArguments(false)
     .description(
       'Lead: choose where your team delivers reports (Teams webhook, git repository, or both), set it up, then print the install command for your team (installs nothing on this machine)'
     )
@@ -177,7 +196,10 @@ function createSyncBootstrapCommand(): Command {
  * install runner so loading `codemie analytics` never pulls in the scheduler module. */
 function createSyncInstallCommand(): Command {
   return new Command('install')
-    .description('Developer: register the daily delivery job on this machine')
+    .allowExcessArguments(false)
+    .description(
+      'Developer: register the daily delivery job on this machine and make the local folder its analytics destination (Claude Code, Copilot CLI and Copilot Chat set up to send there)'
+    )
     .option(
       '--webhook <url>',
       "The team's https webhook URL that receives the daily report (one of two possible delivery targets, alongside --git-repo; at least one is required)"
@@ -186,10 +208,15 @@ function createSyncInstallCommand(): Command {
     .option('--git-repo <url>', 'URL of a team git repository to push the daily report into (the other possible delivery target)')
     .option('--git-branch <name>', 'Branch to push to (default: the repository\'s default branch)')
     .option('--git-path <dir>', 'Repo-relative directory the report is pushed under (default: the repository root)')
-    .option('--format <json>', "Report export format for every configured delivery target (default and only accepted value: json)")
+    .option('--format <json>', "Report export format for every configured delivery target (default and only accepted value: json); the OTLP files of the local folder are delivered beside it")
     .option('--at <HH:MM>', 'Daily run time, 24-hour local time (default: 03:00)')
     .option('--lookback-days <n>', 'Session window looked back on each run, 1-30 (default: 7)')
     .option('--include-external <policy>', 'Native agent sessions CodeMie did not launch: windows, always, or never (default: never)')
+    .option(
+      '--task-name <name>',
+      'Full name of the scheduler task, used as-is (default: com.epam.codemie.analytics-sync on macOS, codemie-analytics-sync on Linux, "CodeMie Analytics Sync" on Windows). No "/", "\\" or "..", no leading "-" or ".", at most 100 characters'
+    )
+    .option('--force', 'Overwrite an existing scheduler task with the --task-name name that this tool did not create')
     .action(async (options: InstallOptions) => {
       const { runInstall, createRealInstallDeps } = await import('./sync/install.js');
       process.exitCode = await runInstall(options, createRealInstallDeps());
@@ -200,6 +227,7 @@ function createSyncInstallCommand(): Command {
  * current settings, and the outcome of the last run. */
 function createSyncStatusCommand(): Command {
   return new Command('status')
+    .allowExcessArguments(false)
     .description('Developer: show whether the delivery job is installed and its last outcome')
     .action(async () => {
       const { runStatus, createRealStatusDeps } = await import('./sync/status.js');
@@ -213,22 +241,31 @@ function createSyncStatusCommand(): Command {
  * `run` without it. */
 function createSyncRunCommand(): Command {
   return new Command('run')
+    .allowExcessArguments(false)
     .description(
-      'Developer or the daily scheduled job: send the pending analytics report to the configured webhook and/or team git repository now'
+      'Developer or the daily scheduled job: send the pending analytics report and the OTLP files of the local folder to the configured webhook and/or team git repository now'
     )
     .addOption(new Option('--scheduled').hideHelp())
-    .action(async () => {
+    .action(async (opts: { scheduled?: boolean }) => {
+      if (opts.scheduled) {
+        const { switchBeforeScheduledRun } = await import('./sync/scheduled-switch.js');
+        await switchBeforeScheduledRun();
+      }
       const { runSync, realSyncDeps } = await import('./sync/run-sync.js');
       process.exitCode = await runSync(realSyncDeps());
     });
 }
 
 /** `codemie analytics sync uninstall` — removes the OS job and the settings holding the
- * webhook and/or team git repository target. The last-sent marker(s), the run log and the
- * git target's working copy are kept. */
+ * webhook and/or team git repository target; a job the OS refuses to remove is named with the
+ * OS's message and only its name stays in the settings file for a retry. The last-sent
+ * marker(s), the sync email marker, the run log and the git target's working copy are kept. */
 function createSyncUninstallCommand(): Command {
   return new Command('uninstall')
-    .description('Developer: remove the delivery job and its settings from this machine')
+    .allowExcessArguments(false)
+    .description(
+      'Developer: remove the delivery job and its settings from this machine, and the local folder as its destination (the folder itself stays)'
+    )
     .action(async () => {
       const { runUninstall, createRealUninstallDeps } = await import('./sync/uninstall.js');
       process.exitCode = await runUninstall(createRealUninstallDeps());
@@ -249,7 +286,8 @@ function applyCommonOptions(command: Command): Command {
     .option('--export [format]', 'Write report: html (default), json, or both')
     .option('-o, --output <path>', 'Output file or directory (default: ./codemie-analytics-YYYY-MM-DD.{ext})')
     .option('--open', 'Open the generated HTML report in the default browser')
-    .option('--redact', 'Omit prompt text (session titles) and absolute paths from the exported report, for sharing outside this machine')
+    .option('--redact', 'Omit prompt text (session titles) and absolute paths from the exported report, for sharing outside this machine (with prompt reduction on, titles keep only command names and ticket/MR refs instead)')
+    .option('--unreduced', 'Show full local data even when prompt reduction is on (local report only; sync stays reduced)')
     .addOption(removedOption(REMOVED_REPORT_FLAGS[0].entry, REMOVED_REPORT_FLAGS[0].flags))
     .addOption(removedOption(REMOVED_REPORT_FLAGS[1].entry, REMOVED_REPORT_FLAGS[1].flags))
     .addOption(removedOption(REMOVED_REPORT_FLAGS[2].entry, REMOVED_REPORT_FLAGS[2].flags));
@@ -317,7 +355,9 @@ export async function runAnalytics(options: AnalyticsOptions, source: AnalyticsS
     const { analytics, costResult } = loaded;
 
     // Display results
-    const formatter = new AnalyticsFormatter(options.verbose);
+    const { resolveReportPrivacyMode } = await import('./report/redact.js');
+    const privacyMode = await resolveReportPrivacyMode(options, process.cwd(), analytics.projects.map((project) => project.projectPath));
+    const formatter = new AnalyticsFormatter(options.verbose, privacyMode === 'reduce');
     formatter.displayRoot(analytics);
     formatter.displayProjects(analytics.projects);
     formatter.displayCost(keptCostSummary(costResult.summary, costResult.index, analytics));
@@ -327,7 +367,7 @@ export async function runAnalytics(options: AnalyticsOptions, source: AnalyticsS
       const { buildPayload } = await import('./report/payload-builder.js');
       const { generateReport, generateReportJson, writeReportWithFallback } = await import('./report/report-generator.js');
       const { resolveOutputTargets } = await import('./report/output-target.js');
-      const { redactPayload } = await import('./report/redact.js');
+      const { redactPayloadPerSession } = await import('./report/redact.js');
 
       // Load user email for report metadata and filename; non-fatal if config is unavailable.
       let userEmail: string | undefined;
@@ -367,7 +407,7 @@ export async function runAnalytics(options: AnalyticsOptions, source: AnalyticsS
         ...(filter.fromDate !== undefined && { periodStart: filter.fromDate.toISOString() }),
         ...(filter.toDate !== undefined && { periodEnd: filter.toDate.toISOString() }),
       });
-      const payload = options.redact ? redactPayload(builtPayload) : builtPayload;
+      const payload = await redactPayloadPerSession(builtPayload, options);
 
       const targets = resolveOutputTargets(exportFormat, output, process.cwd(), userEmail);
       let htmlPath = targets.html;
@@ -480,7 +520,7 @@ function parseFilterOptions(options: AnalyticsOptions): AnalyticsFilter {
   if (options.last) {
     const duration = parseDuration(options.last);
     if (!duration) {
-      throw new ConfigurationError(`Invalid --last duration "${options.last}" — use a number and a unit, e.g. 7d, 24h, 30m`);
+      throw new ConfigurationError(invalidDurationMessage(options.last));
     }
     filter.fromDate = new Date(Date.now() - duration);
     filter.toDate = new Date();
